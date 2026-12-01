@@ -1,4 +1,3 @@
-
 from pathlib import Path
 import time
 
@@ -6,11 +5,10 @@ import numpy as np
 import pandas as pd
 import joblib
 
-from sklearn.ensemble import (
-    RandomForestClassifier,
-    ExtraTreesClassifier,
-    HistGradientBoostingClassifier
-)
+from sklearn.model_selection import StratifiedKFold, train_test_split, ParameterGrid
+from sklearn.pipeline import make_pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.ensemble import RandomForestClassifier
 
 from sklearn.metrics import (
     accuracy_score,
@@ -19,244 +17,201 @@ from sklearn.metrics import (
     f1_score,
     roc_auc_score,
     average_precision_score,
-    classification_report,
-    confusion_matrix
+    confusion_matrix,
+    classification_report
 )
-
-from sklearn.model_selection import train_test_split
-from sklearn.utils.class_weight import compute_sample_weight
 
 
 start_time = time.time()
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_PATH = BASE_DIR / "cardio_train.csv"
-MODEL_PATH = BASE_DIR / "cardio_model.joblib"
+DATA_PATH = BASE_DIR / "diabetes.csv"
+MODEL_PATH = BASE_DIR / "diabetes_model.joblib"
 
-TARGET_RECALL = 0.95
+TARGET_RECALL = 0.90
+N_SPLITS = 5
+RANDOM_STATE = 42
 
-df = pd.read_csv(DATA_PATH, sep=";")
+df = pd.read_csv(DATA_PATH)
 
-df["age"] = df["age"] / 365.25
-df["gender"] = df["gender"].map({1: 0, 2: 1})
+X = df.drop(columns=["Outcome"]).copy()
+y = df["Outcome"]
 
-df = df[
-    (df["ap_hi"].between(60, 250)) &
-    (df["ap_lo"].between(40, 200)) &
-    (df["ap_hi"] >= df["ap_lo"]) &
-    (df["height"].between(100, 250)) &
-    (df["weight"].between(30, 200))
-].copy()
+missing_columns = [
+    "Glucose",
+    "BloodPressure",
+    "SkinThickness",
+    "Insulin",
+    "BMI"
+]
 
-df["bmi"] = df["weight"] / (df["height"] / 100) ** 2
-df["pulse_pressure"] = df["ap_hi"] - df["ap_lo"]
-df["mean_arterial_pressure"] = (
-    df["ap_lo"] + df["pulse_pressure"] / 3
-)
-df["bp_ratio"] = df["ap_hi"] / df["ap_lo"]
+for column in missing_columns:
+    if column in X.columns:
+        X[column] = X[column].replace(0, np.nan)
 
-X = df.drop(columns=["cardio", "id"])
-y = df["cardio"]
-
-X_train, X_temp, y_train, y_temp = train_test_split(
-    X,
-    y,
-    test_size=0.30,
-    random_state=42,
-    stratify=y
-)
-
-X_val, X_test, y_val, y_test = train_test_split(
-    X_temp,
-    y_temp,
-    test_size=0.50,
-    random_state=42,
-    stratify=y_temp
-)
-
-medians = X_train.median()
-
-X_train = X_train.fillna(medians)
-X_val = X_val.fillna(medians)
-X_test = X_test.fillna(medians)
-
-models = {
-    "RandomForest": RandomForestClassifier(
-        n_estimators=350,
-        max_depth=None,
-        min_samples_split=5,
-        min_samples_leaf=2,
-        max_features="sqrt",
-        class_weight="balanced_subsample",
-        random_state=42,
-        n_jobs=-1
-    ),
-
-    "ExtraTrees": ExtraTreesClassifier(
-        n_estimators=400,
-        max_depth=None,
-        min_samples_split=5,
-        min_samples_leaf=2,
-        max_features="sqrt",
-        class_weight="balanced",
-        random_state=42,
-        n_jobs=-1
-    ),
-
-    "HistGradientBoosting": HistGradientBoostingClassifier(
-        max_iter=300,
-        learning_rate=0.06,
-        max_leaf_nodes=31,
-        min_samples_leaf=30,
-        l2_regularization=1.0,
-        early_stopping=True,
-        random_state=42
-    )
+param_grid = {
+    "max_depth": [4, 6, None],
+    "min_samples_leaf": [2, 5],
+    "max_features": ["sqrt", 0.5]
 }
 
-results = []
 
-for name, model in models.items():
-
-    print(f"\nTraining {name}...")
-
-    model_start = time.time()
-
-    if name == "HistGradientBoosting":
-        weights = compute_sample_weight(
+def build_model(params, n_estimators):
+    return make_pipeline(
+        SimpleImputer(strategy="median"),
+        RandomForestClassifier(
+            n_estimators=n_estimators,
+            max_depth=params["max_depth"],
+            min_samples_split=4,
+            min_samples_leaf=params["min_samples_leaf"],
+            max_features=params["max_features"],
             class_weight="balanced",
-            y=y_train
+            random_state=RANDOM_STATE,
+            n_jobs=-1
         )
-        model.fit(
-            X_train,
-            y_train,
-            sample_weight=weights
-        )
-    else:
-        model.fit(X_train, y_train)
+    )
 
-    probabilities = model.predict_proba(X_val)[:, 1]
 
-    best_threshold = 0.0
-    best_precision = -1
-    best_recall = 0.0
-    best_f1 = 0.0
+def find_threshold(y_true, probabilities, target_recall):
+    best = {"threshold": 0.0, "precision": -1.0, "recall": 0.0, "f1": 0.0}
 
     for threshold in np.linspace(0.0, 1.0, 501):
-
         predictions = (probabilities >= threshold).astype(int)
 
-        precision = precision_score(
-            y_val, predictions, zero_division=0
-        )
+        precision = precision_score(y_true, predictions, zero_division=0)
+        recall = recall_score(y_true, predictions, zero_division=0)
+        f1 = f1_score(y_true, predictions, zero_division=0)
 
-        recall = recall_score(
-            y_val, predictions, zero_division=0
-        )
-
-        f1 = f1_score(
-            y_val, predictions, zero_division=0
-        )
-
-        if recall >= TARGET_RECALL:
-
+        if recall >= target_recall:
             if (
-                precision > best_precision or
-                (
-                    precision == best_precision and
-                    recall > best_recall
-                )
+                precision > best["precision"] or
+                (precision == best["precision"] and f1 > best["f1"])
             ):
-                best_threshold = threshold
-                best_precision = precision
-                best_recall = recall
-                best_f1 = f1
+                best = {
+                    "threshold": threshold,
+                    "precision": precision,
+                    "recall": recall,
+                    "f1": f1
+                }
 
-    results.append({
-        "name": name,
-        "model": model,
-        "threshold": best_threshold,
-        "precision": best_precision,
-        "recall": best_recall,
-        "f1": best_f1
-    })
-
-    print(f"Validation Precision: {best_precision:.4f}")
-    print(f"Validation Recall: {best_recall:.4f}")
-    print(f"Validation F1: {best_f1:.4f}")
-    print(f"Threshold: {best_threshold:.3f}")
-    print(f"Training Time: {time.time() - model_start:.2f} seconds")
+    return best
 
 
-best_result = max(
+def run_cv(params, n_estimators):
+    cv = StratifiedKFold(
+        n_splits=N_SPLITS,
+        shuffle=True,
+        random_state=RANDOM_STATE
+    )
+
+    oof_probabilities = np.zeros(len(X))
+    fold_thresholds = []
+
+    for fold, (train_idx, test_idx) in enumerate(cv.split(X, y), start=1):
+        X_fold_train = X.iloc[train_idx]
+        y_fold_train = y.iloc[train_idx]
+        X_fold_test = X.iloc[test_idx]
+
+        X_inner_train, X_val, y_inner_train, y_val = train_test_split(
+            X_fold_train,
+            y_fold_train,
+            test_size=0.25,
+            random_state=RANDOM_STATE + fold,
+            stratify=y_fold_train
+        )
+
+        threshold_model = build_model(params, n_estimators)
+        threshold_model.fit(X_inner_train, y_inner_train)
+        val_probabilities = threshold_model.predict_proba(X_val)[:, 1]
+
+        fold_thresholds.append(
+            find_threshold(y_val, val_probabilities, TARGET_RECALL)["threshold"]
+        )
+
+        fold_model = build_model(params, n_estimators)
+        fold_model.fit(X_fold_train, y_fold_train)
+        oof_probabilities[test_idx] = fold_model.predict_proba(X_fold_test)[:, 1]
+
+    final_threshold = float(np.median(fold_thresholds))
+    oof_predictions = (oof_probabilities >= final_threshold).astype(int)
+
+    return {
+        "params": params,
+        "threshold": final_threshold,
+        "probabilities": oof_probabilities,
+        "predictions": oof_predictions,
+        "precision": precision_score(y, oof_predictions, zero_division=0),
+        "recall": recall_score(y, oof_predictions, zero_division=0),
+        "f1": f1_score(y, oof_predictions, zero_division=0),
+        "auc": roc_auc_score(y, oof_probabilities),
+        "ap": average_precision_score(y, oof_probabilities)
+    }
+
+
+results = []
+grid = list(ParameterGrid(param_grid))
+
+for i, params in enumerate(grid, start=1):
+    result = run_cv(params, 300)
+    results.append(result)
+
+    print(
+        f"[{i}/{len(grid)}] {params} | "
+        f"Precision: {result['precision']:.4f} | "
+        f"Recall: {result['recall']:.4f} | "
+        f"F1: {result['f1']:.4f} | "
+        f"AUC: {result['auc']:.4f} | "
+        f"AP: {result['ap']:.4f} | "
+        f"Threshold: {result['threshold']:.3f}"
+    )
+
+best_search = max(
     results,
-    key=lambda x: (x["precision"], x["recall"], x["f1"])
+    key=lambda r: (r["precision"], r["ap"], r["recall"], r["f1"])
 )
 
-best_model = best_result["model"]
-best_threshold = best_result["threshold"]
+best_params = best_search["params"]
 
-print("\n========== FINAL MODEL ==========")
-print("Selected Model:", best_result["name"])
-print("Selected Threshold:", best_threshold)
+print("\n========== BEST PARAMETERS ==========")
+print(best_params)
 
-test_probabilities = best_model.predict_proba(X_test)[:, 1]
+best_result = run_cv(best_params, 600)
+final_threshold = best_result["threshold"]
+oof_probabilities = best_result["probabilities"]
+oof_predictions = best_result["predictions"]
 
-test_predictions = (
-    test_probabilities >= best_threshold
-).astype(int)
-
-print("\n========== TEST RESULTS ==========")
-
-print("Accuracy:", round(
-    accuracy_score(y_test, test_predictions), 4
-))
-
-print("Precision:", round(
-    precision_score(y_test, test_predictions, zero_division=0), 4
-))
-
-print("Recall:", round(
-    recall_score(y_test, test_predictions, zero_division=0), 4
-))
-
-print("F1 Score:", round(
-    f1_score(y_test, test_predictions, zero_division=0), 4
-))
-
-print("ROC AUC:", round(
-    roc_auc_score(y_test, test_probabilities), 4
-))
-
-print("Average Precision:", round(
-    average_precision_score(y_test, test_probabilities), 4
-))
+print("\n========== CROSS VALIDATION RESULTS ==========")
+print("Accuracy:", round(accuracy_score(y, oof_predictions), 4))
+print("Precision:", round(precision_score(y, oof_predictions, zero_division=0), 4))
+print("Recall:", round(recall_score(y, oof_predictions, zero_division=0), 4))
+print("F1 Score:", round(f1_score(y, oof_predictions, zero_division=0), 4))
+print("ROC AUC:", round(roc_auc_score(y, oof_probabilities), 4))
+print("Average Precision:", round(average_precision_score(y, oof_probabilities), 4))
 
 print("\nClassification Report")
-print(classification_report(y_test, test_predictions))
+print(classification_report(y, oof_predictions, zero_division=0))
 
-cm = confusion_matrix(y_test, test_predictions)
-
-tn, fp, fn, tp = cm.ravel()
+cm = confusion_matrix(y, oof_predictions)
 
 print("\nConfusion Matrix")
 print(cm)
+
+tn, fp, fn, tp = cm.ravel()
 
 print("\nConfusion Matrix Details")
 print("True Negative:", tn)
 print("False Positive:", fp)
 print("False Negative:", fn)
 print("True Positive:", tp)
+print("Missed Diabetes Patients (%):", round(fn / (fn + tp) * 100, 2))
 
-print(
-    "Missed Sick Patients (%):",
-    round(fn / (fn + tp) * 100, 2)
-)
+print("\nFinal Threshold:", round(final_threshold, 3))
 
-best_model.threshold_ = float(best_threshold)
-best_model.feature_names_in_ = np.array(X.columns)
+final_model = build_model(best_params, 600)
+final_model.fit(X, y)
+final_model.threshold_ = final_threshold
 
-joblib.dump(best_model, MODEL_PATH)
+joblib.dump(final_model, MODEL_PATH)
 
 print("\nModel Saved:", MODEL_PATH)
 print("Total Execution Time:", round(time.time() - start_time, 2), "seconds")
